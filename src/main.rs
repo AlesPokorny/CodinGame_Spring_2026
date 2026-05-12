@@ -1,4 +1,4 @@
-use std::io;
+use std::{fmt::{Debug, Display}, io, ops::{Index, IndexMut}};
 
 macro_rules! parse_type {
     ($x:expr, $t:ident) => {
@@ -43,6 +43,13 @@ impl Pos {
     }
 }
 
+impl Display for Pos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Pos({},{})", self.x, self.y)
+    }
+}
+
+#[derive(Copy, Clone)]
 struct Tree {
     pos: Pos,
     kind: TreeType,
@@ -62,6 +69,24 @@ impl From<Vec<String>> for Tree {
             fruits: parse_number!(value[5]),
             cooldown: parse_number!(value[6]),
         }
+    }
+}
+
+impl Debug for Tree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}({},{})", self.kind, self.pos.x, self.pos.y)
+    }
+}
+
+impl Display for Tree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = self.kind.to_string().chars().nth(0).unwrap();
+
+        if self.size < 4 {
+            s = s.to_ascii_lowercase();
+        }
+        write!(f, "{}", s)
+
     }
 }
 
@@ -106,6 +131,7 @@ impl From<Vec<String>> for Troll {
     }
 }
 
+#[derive(Copy, Clone)]
 enum TreeType {
     Plum,
     Lemon,
@@ -125,10 +151,33 @@ impl From<&str> for TreeType {
     }
 }
 
+impl Display for TreeType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Self::Plum => "PLUM",
+            Self::Lemon => "LEMON",
+            Self::Apple => "APPLE",
+            Self::Banana => "BANANA",
+        };
+        write!(f, "{}", s)
+    }
+}
+
 enum Field {
     Grass,
     Tree(Tree),
     Home,
+}
+
+impl Display for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Self::Grass => ".",
+            Self::Tree(t) => &t.to_string(),
+            Self::Home => "⌂",
+        };
+        write!(f, "{}", s)
+    }
 }
 
 struct World {
@@ -153,7 +202,38 @@ impl World {
         self.home = pos;
         self.map[pos.y][pos.x] = Field::Home;
     }
+
+    fn print(&self) {
+        for row in self.map.iter() {
+            for field in row.iter() {
+                eprint!("{}", field);
+
+            }
+            eprintln!();
+        }
+    }
+
+    fn update_trees(&mut self, trees: &Vec<Tree>) {
+        for tree in trees {
+            self[tree.pos] = Field::Tree(*tree)
+        }
+    }
 }
+
+impl Index<Pos> for World {
+    type Output = Field;
+
+    fn index(&self, index: Pos) -> &Self::Output {
+        &self.map[index.y][index.x]
+    }
+}
+
+impl IndexMut<Pos> for World {
+    fn index_mut(&mut self, index: Pos) -> &mut Self::Output {
+        &mut self.map[index.y][index.x]
+    }
+}
+
 
 struct Score([[u8; 6]; 2]);
 
@@ -176,7 +256,7 @@ struct Game {
     world: World,
     friendly_trolls: Vec<Troll>,
     opponent_trolls: Vec<Troll>,
-    trees: Vec<Tree>,
+    trees: Vec<Tree>,  // not sure if I am gonna use these
     score: Score,
 }
 
@@ -217,6 +297,7 @@ impl Game {
             let tree = Tree::from(inputs);
             trees.push(tree);
         }
+        self.world.update_trees(&trees);
         self.trees = trees;
     }
 
@@ -238,11 +319,11 @@ impl Game {
         self.friendly_trolls = friendly_trolls;
         self.opponent_trolls = opponent_trolls;
     }
+
 }
 
 fn main() {
     let inputs = get_input_vector!();
-    eprintln!("{:?}", inputs);
     let mut game = Game::new(parse_type!(inputs[0], usize), parse_type!(inputs[1], usize));
     game.set_home();
 
@@ -250,6 +331,7 @@ fn main() {
     loop {
         game.get_score();
         game.get_trees();
+        game.world.print();
         game.get_trolls();
 
         // valid actions:
