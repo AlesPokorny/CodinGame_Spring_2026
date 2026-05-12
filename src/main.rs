@@ -1,4 +1,9 @@
-use std::{fmt::{Debug, Display}, io, ops::{Index, IndexMut}};
+use std::{
+    collections::{HashSet, VecDeque},
+    fmt::{Debug, Display},
+    io,
+    ops::{Index, IndexMut},
+};
 
 macro_rules! parse_type {
     ($x:expr, $t:ident) => {
@@ -31,7 +36,36 @@ macro_rules! get_input_vector {
     }};
 }
 
+#[derive(Debug)]
+pub struct OutOfBoundsError;
+
+const DIRECTIONS: [Direction; 4] = [
+    Direction::Right,
+    Direction::Down,
+    Direction::Left,
+    Direction::Up,
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Up,
+    Right,
+    Down,
+    Left,
+}
+
+impl Direction {
+    pub fn is_opposite(&self, other: &Self) -> bool {
+        match self {
+            Self::Down => other == &Self::Up,
+            Self::Up => other == &Self::Down,
+            Self::Left => other == &Self::Right,
+            Self::Right => other == &Self::Left,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Pos {
     x: usize,
     y: usize,
@@ -41,11 +75,71 @@ impl Pos {
     fn new(x: usize, y: usize) -> Self {
         Self { x, y }
     }
+
+    fn add_direction(
+        &self,
+        dir: &Direction,
+        max_size: (usize, usize),
+    ) -> Result<Pos, OutOfBoundsError> {
+        match dir {
+            Direction::Up => {
+                if self.y > 0 {
+                    Ok(Self::new(self.x, self.y - 1))
+                } else {
+                    Err(OutOfBoundsError)
+                }
+            }
+            Direction::Right => {
+                if self.x + 1 < max_size.0 {
+                    Ok(Self::new(self.x + 1, self.y))
+                } else {
+                    Err(OutOfBoundsError)
+                }
+            }
+            Direction::Down => {
+                if self.y + 1 < max_size.1 {
+                    Ok(Self::new(self.x, self.y + 1))
+                } else {
+                    Err(OutOfBoundsError)
+                }
+            }
+            Direction::Left => {
+                if self.x > 0 {
+                    Ok(Self::new(self.x - 1, self.y))
+                } else {
+                    Err(OutOfBoundsError)
+                }
+            }
+        }
+    }
+
+    fn distance(&self, pos: &Pos) -> usize {
+        self.x.abs_diff(pos.x) + self.y.abs_diff(pos.y)
+    }
 }
 
 impl Display for Pos {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Pos({},{})", self.x, self.y)
+    }
+}
+
+enum GameMove {
+    Move((u8, Pos)),
+    Harvest(u8),
+    Drop(u8),
+    Wait,
+}
+
+impl Display for GameMove {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Self::Move((id, pos)) => format!("MOVE {} {} {}", id, pos.x, pos.y),
+            Self::Harvest(id) => format!("HARVEST {}", id),
+            Self::Drop(id) => format!("DROP {}", id),
+            Self::Wait => "WAIT".to_owned(),
+        };
+        write!(f, "{}", s)
     }
 }
 
@@ -86,7 +180,6 @@ impl Display for Tree {
             s = s.to_ascii_lowercase();
         }
         write!(f, "{}", s)
-
     }
 }
 
@@ -128,6 +221,56 @@ impl From<Vec<String>> for Troll {
             iron: vec[12],
             wood: vec[13],
         }
+    }
+}
+
+impl Troll {
+    fn find_closes_fruity_tree(&self, world: &World) -> Pos {
+        let mut queue = VecDeque::with_capacity(4);
+        let mut seen: HashSet<Pos> = HashSet::new();
+
+        let mut closest_fruitless_tree = None;
+
+        for dir in DIRECTIONS.iter() {
+            if let Ok(new_pos) = self.pos.add_direction(dir, world.size) {
+                queue.push_back(new_pos);
+            }
+        }
+
+        while let Some(pos) = queue.pop_front() {
+            seen.insert(pos);
+            let field = &world[pos];
+            match field {
+                Field::Tree(tree) => {
+                    if tree.fruits > 0 {
+                        return pos;
+                    }
+                    if closest_fruitless_tree.is_none() {
+                        closest_fruitless_tree = Some(pos);
+                    }
+                }
+                _ => {}
+            }
+
+            for dir in DIRECTIONS.iter() {
+                if let Ok(new_pos) = pos.add_direction(dir, world.size) {
+                    if seen.contains(&new_pos) {
+                        continue;
+                    }
+                    queue.push_back(new_pos);
+                }
+            }
+        }
+
+        closest_fruitless_tree.unwrap()
+    }
+
+    fn filled_capacity(&self) -> u8 {
+        self.plum + self.lemon + self.apple + self.banana + self.iron + self.wood
+    }
+
+    fn has_space(&self) -> bool {
+        self.capacity > self.filled_capacity()
     }
 }
 
@@ -207,7 +350,6 @@ impl World {
         for row in self.map.iter() {
             for field in row.iter() {
                 eprint!("{}", field);
-
             }
             eprintln!();
         }
@@ -234,7 +376,6 @@ impl IndexMut<Pos> for World {
     }
 }
 
-
 struct Score([[u8; 6]; 2]);
 
 impl Score {
@@ -256,7 +397,7 @@ struct Game {
     world: World,
     friendly_trolls: Vec<Troll>,
     opponent_trolls: Vec<Troll>,
-    trees: Vec<Tree>,  // not sure if I am gonna use these
+    trees: Vec<Tree>, // not sure if I am gonna use these
     score: Score,
 }
 
@@ -320,6 +461,46 @@ impl Game {
         self.opponent_trolls = opponent_trolls;
     }
 
+    fn calculate_troll_moves(&self) -> Vec<GameMove> {
+        let mut moves = Vec::with_capacity(self.friendly_trolls.len());
+        for troll in self.friendly_trolls.iter() {
+            let game_move;
+            if troll.has_space() {
+                match self.world[troll.pos] {
+                    Field::Grass => {
+                        let target_pos = troll.find_closes_fruity_tree(&self.world);
+                        game_move = GameMove::Move((troll.id, target_pos));
+                    }
+                    Field::Tree(tree) => {
+                        game_move = if tree.fruits > 0 {
+                            GameMove::Harvest(troll.id)
+                        } else {
+                            let target_pos = troll.find_closes_fruity_tree(&self.world);
+                            GameMove::Move((troll.id, target_pos))
+                        };
+                    }
+                    Field::Home => {
+                        game_move = if troll.filled_capacity() > 0 {
+                            GameMove::Drop(troll.id)
+                        } else {
+                            let target_pos = troll.find_closes_fruity_tree(&self.world);
+                            GameMove::Move((troll.id, target_pos))
+                        }
+                    }
+                }
+            } else {
+                eprintln!("{} {}", troll.pos, self.world.home);
+                game_move = if troll.pos.distance(&self.world.home) == 1 {
+                    GameMove::Drop(troll.id)
+                } else {
+                    GameMove::Move((troll.id, self.world.home))
+                }
+            }
+            moves.push(game_move)
+        }
+
+        moves
+    }
 }
 
 fn main() {
@@ -334,10 +515,10 @@ fn main() {
         game.world.print();
         game.get_trolls();
 
-        // valid actions:
-        // MOVE <id> <x> <y>
-        // HARVEST <id> - when you are on the same cell as a tree
-        // DROP <id> - when you are next to your shack and carry items
-        println!("MOVE 0 7 7");
+        let moves = game.calculate_troll_moves();
+
+        for game_move in moves {
+            println!("{}", game_move);
+        }
     }
 }
