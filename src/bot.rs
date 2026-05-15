@@ -56,9 +56,11 @@ const TREE_TYPES: [TreeType; 4] = [
     TreeType::Banana,
 ];
 
-const TROLL_TRAINING_STATS: [[u8; 4]; 4] = [[1, 1, 1, 1], [1, 1, 1, 1], [2, 2, 0, 2], [2, 4, 0, 2]];
+const TROLL_TRAINING_STATS: [[u8; 4]; 4] = [[1, 1, 1, 0], [1, 1, 1, 1], [2, 2, 0, 2], [2, 4, 0, 2]];
 
 const RESOURCE_INDICES_FOR_TRAINING: [usize; 4] = [0, 1, 2, 4];
+
+const MAX_PLANTING_DISTANCE: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -139,7 +141,7 @@ impl Display for Pos {
 }
 
 enum GameMove {
-    Move((TrollID, Pos)),
+    Move((TrollID, Pos, Pos)), // Troll ID, target position, next position
     Harvest(TrollID),
     Drop(TrollID),
     Wait,
@@ -153,7 +155,7 @@ enum GameMove {
 impl Display for GameMove {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
-            Self::Move((id, pos)) => format!("MOVE {} {} {}", id, pos.x, pos.y),
+            Self::Move((id, pos, _)) => format!("MOVE {} {} {}", id, pos.x, pos.y),
             Self::Harvest(id) => format!("HARVEST {}", id),
             Self::Drop(id) => format!("DROP {}", id),
             Self::Wait => "WAIT".to_owned(),
@@ -241,7 +243,6 @@ struct Troll {
     id: TrollID,
     player: u8,
     pos: Pos,
-    target_pos: Pos,
     speed: u8,
     capacity: u8,
     harvest_power: u8,
@@ -265,7 +266,6 @@ impl From<Vec<String>> for Troll {
             id: TrollID(vec[0]),
             player: vec[1],
             pos: Pos::new(vec[2] as usize, vec[3] as usize),
-            target_pos: Pos::new(vec[2] as usize, vec[3] as usize),
             speed: vec[4],
             capacity: vec[5],
             harvest_power: vec[6],
@@ -287,9 +287,14 @@ impl Troll {
         stash: &Stash,
         fields_to_avoid: &Vec<Vec<bool>>,
     ) -> GameMove {
-        let closest_grass =
-            world.find_closest_field_from_pos(&world.home, fields_to_avoid, &Field::Grass, None);
-        if closest_grass.distance(&world.home) < 4 {
+        if let Some((closest_grass, next_pos, _)) = world.find_closest_field_from_pos(
+            &world.home,
+            self.speed,
+            fields_to_avoid,
+            &Field::Grass,
+            None,
+            Some(MAX_PLANTING_DISTANCE),
+        ) {
             if let Some(seed) = stash.get_lowest_seed_we_have() {
                 let (tree_type, n_seeds) = self.get_most_carrying_seeds();
                 if n_seeds > 0 {
@@ -299,7 +304,7 @@ impl Troll {
                         return GameMove::Plant((self.id, tree_type));
                     }
                     // go there
-                    return GameMove::Move((self.id, closest_grass));
+                    return GameMove::Move((self.id, closest_grass, next_pos));
                 } else {
                     // return home and refill
                     if world.home.distance(&self.pos) <= 1 {
@@ -307,7 +312,9 @@ impl Troll {
                         return GameMove::Pick((self.id, seed));
                     }
                     // go home
-                    return GameMove::Move((self.id, world.home));
+                    let (target_pos, next_pos, _) =
+                        world.find_home(&self.pos, self.speed, fields_to_avoid);
+                    return GameMove::Move((self.id, target_pos, next_pos));
                 }
             }
         }
@@ -329,11 +336,18 @@ impl Troll {
             if (self.pos.distance(&world.home) == 1) & (self.filled_capacity() > 0) {
                 return GameMove::Drop(self.id);
             }
-            let target_pos =
-                world.find_closest_field_from_pos(&self.pos, fields_to_avoid, &Field::Iron, None);
-            return GameMove::Move((self.id, target_pos));
+            if let Some((target_pos, next_pos, _)) = world.find_closest_field_from_pos(
+                &self.pos,
+                self.speed,
+                fields_to_avoid,
+                &Field::Iron,
+                None,
+                None,
+            ) {
+                return GameMove::Move((self.id, target_pos, next_pos));
+            }
         }
-        self.go_home(world)
+        self.go_home(world, fields_to_avoid)
     }
 
     fn calculate_chopping_move(
@@ -354,17 +368,20 @@ impl Troll {
                     } else {
                         self.pos
                     };
-                    let target_pos = world.find_closest_field_from_pos(
+                    if let Some((target_pos, next_pos, _)) = world.find_closest_field_from_pos(
                         &from_pos,
+                        self.speed,
                         fields_to_avoid,
                         &Field::Tree(Tree::default()),
                         None,
-                    );
-                    return GameMove::Move((self.id, target_pos));
+                        None,
+                    ) {
+                        return GameMove::Move((self.id, target_pos, next_pos));
+                    }
                 }
             }
         }
-        self.go_home(world)
+        self.go_home(world, fields_to_avoid)
     }
 
     fn calculate_harvesting_move(
@@ -377,34 +394,29 @@ impl Troll {
             match world[self.pos] {
                 Field::Tree(tree) => {
                     if let Some(prio) = priority {
-                        if (tree.kind == prio) & (tree.fruits > 0 ) {
+                        if (tree.kind == prio) & (tree.fruits > 0) {
                             return GameMove::Harvest(self.id);
                         }
                     }
-
-                    let target_pos = world.find_closest_field_from_pos(
-                        &self.pos,
-                        fields_to_avoid,
-                        &Field::Tree(Tree::default()),
-                        priority,
-                    );
-                    return GameMove::Move((self.id, target_pos));
                 }
                 _ => {
                     if (self.pos.distance(&world.home) == 1) & (self.filled_capacity() > 0) {
                         return GameMove::Drop(self.id);
                     }
-                    let target_pos = world.find_closest_field_from_pos(
-                        &self.pos,
-                        fields_to_avoid,
-                        &Field::Tree(Tree::default()),
-                        priority,
-                    );
-                    return GameMove::Move((self.id, target_pos));
                 }
             }
+            if let Some((target_pos, next_pos, _)) = world.find_closest_field_from_pos(
+                &self.pos,
+                self.speed,
+                fields_to_avoid,
+                &Field::Tree(Tree::default()),
+                priority,
+                None,
+            ) {
+                return GameMove::Move((self.id, target_pos, next_pos));
+            }
         }
-        self.go_home(world)
+        self.go_home(world, fields_to_avoid)
     }
 
     fn get_most_carrying_seeds(&self) -> (TreeType, u8) {
@@ -428,11 +440,17 @@ impl Troll {
         (TreeType::Lemon, self.lemon)
     }
 
-    fn go_home(&self, world: &World) -> GameMove {
+    fn go_home(&self, world: &World, fields_to_avoid: &Vec<Vec<bool>>) -> GameMove {
         if self.pos.distance(&world.home) == 1 {
-            GameMove::Drop(self.id)
+            if self.filled_capacity() > 0 {
+                GameMove::Drop(self.id)
+            } else {
+                // move away
+                GameMove::Move((self.id, world.enemy_home, world.enemy_home))
+            }
         } else {
-            GameMove::Move((self.id, world.home))
+            let (target, next, _) = world.find_home(&self.pos, self.speed, fields_to_avoid);
+            GameMove::Move((self.id, target, next))
         }
     }
 
@@ -587,23 +605,85 @@ impl World {
         }
     }
 
-    fn find_closest_field_from_pos(
+    fn find_home(
         &self,
         from_pos: &Pos,
+        troll_speed: u8,
         fields_to_avoid: &Vec<Vec<bool>>,
-        field_type_target: &Field,
-        tree_priority: Option<TreeType>,
-    ) -> Pos {
-        let mut queue: VecDeque<Pos> = VecDeque::new();
+    ) -> (Pos, Pos, u8) {
+        let mut queue: VecDeque<(Pos, Pos, u8)> = VecDeque::new();
         let mut seen: Vec<Vec<bool>> = fields_to_avoid.clone();
 
         for dir in DIRECTIONS.iter() {
             if let Ok(new_pos) = from_pos.add_direction(dir, self.size) {
-                queue.push_back(new_pos);
+                match self[new_pos] {
+                    Field::Rock | Field::Water | Field::EnemyShack => continue,
+                    _ => {
+                        if new_pos.distance(&self.home) == 1 {
+                            return (new_pos, new_pos, 1);
+                        }
+                    }
+                }
+
+                queue.push_back((new_pos, new_pos, 1));
             }
         }
 
-        while let Some(pos) = queue.pop_front() {
+        while let Some((pos, mut first_pos, distance)) = queue.pop_front() {
+            let was_field_seen = seen.get_mut(pos.y).unwrap().get_mut(pos.x).unwrap();
+            if *was_field_seen {
+                continue;
+            }
+            *was_field_seen = true;
+
+            let field = &self[pos];
+
+            match field {
+                Field::Home => {
+                    panic!(
+                        "Should have not gotten here. We are already standing next to home. Troll that killed it is at {}",
+                        from_pos
+                    )
+                }
+                Field::Rock | Field::Water | Field::EnemyShack => continue,
+                _ => {
+                    if pos.distance(&self.home) == 1 {
+                        return (pos, first_pos, distance + 1);
+                    }
+                    for dir in DIRECTIONS.iter() {
+                        if let Ok(new_pos) = pos.add_direction(dir, self.size) {
+                            if distance <= troll_speed {
+                                first_pos = new_pos;
+                            }
+                            queue.push_back((new_pos, first_pos, distance + 1));
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("Could not find path home. Letting game decide");
+        (self.home, self.home, u8::MAX)
+    }
+
+    fn find_closest_field_from_pos(
+        &self,
+        from_pos: &Pos,
+        troll_speed: u8,
+        fields_to_avoid: &Vec<Vec<bool>>,
+        field_type_target: &Field,
+        tree_priority: Option<TreeType>,
+        max_distance: Option<u8>,
+    ) -> Option<(Pos, Pos, u8)> {
+        let mut queue: VecDeque<(Pos, Pos, u8)> = VecDeque::new();
+        let mut seen: Vec<Vec<bool>> = fields_to_avoid.clone();
+
+        for dir in DIRECTIONS.iter() {
+            if let Ok(new_pos) = from_pos.add_direction(dir, self.size) {
+                queue.push_back((new_pos, new_pos, 1));
+            }
+        }
+
+        while let Some((pos, mut first_pos, distance)) = queue.pop_front() {
             let was_field_seen = seen.get_mut(pos.y).unwrap().get_mut(pos.x).unwrap();
             if *was_field_seen {
                 continue;
@@ -619,30 +699,35 @@ impl World {
                             match tree_priority {
                                 Some(tree_prio) => {
                                     if tree.kind == tree_prio {
-                                        return pos;
+                                        return Some((pos, first_pos, distance));
                                     }
                                 }
-                                None => return pos,
+                                None => return Some((pos, first_pos, distance)),
                             }
                         }
                     }
-                    _ => return pos,
+                    _ => return Some((pos, first_pos, distance)),
                 }
             }
 
             match field {
-                Field::Water | Field::EnemyShack | Field::Home => continue,
+                Field::Rock | Field::Water | Field::EnemyShack | Field::Home => continue,
                 _ => {
                     for dir in DIRECTIONS.iter() {
                         if let Ok(new_pos) = pos.add_direction(dir, self.size) {
-                            queue.push_back(new_pos);
+                            if distance + 1 <= max_distance.unwrap_or(u8::MAX) {
+                                if distance <= troll_speed {
+                                    first_pos = new_pos;
+                                }
+                                queue.push_back((new_pos, first_pos, distance + 1));
+                            }
                         }
                     }
                 }
             }
         }
 
-        self.home
+        None
     }
 }
 
@@ -816,14 +901,7 @@ impl Game {
             let mut troll = Troll::from(inputs);
             // TODO: this might not be true
             match troll.player {
-                0 => {
-                    if let Some(existing_troll) =
-                        friendly_trolls.iter().filter(|t| t.id == troll.id).nth(0)
-                    {
-                        troll.target_pos = existing_troll.target_pos;
-                    }
-                    friendly_trolls.push(troll)
-                }
+                0 => friendly_trolls.push(troll),
                 1 => opponent_trolls.push(troll),
                 _ => panic!("how many players are in this game?!"),
             }
@@ -846,46 +924,59 @@ impl Game {
         let next_troll_stats_option = TROLL_TRAINING_STATS.get(n_trolls - 1);
 
         if next_troll_stats_option.is_none() | (self.round > 250) {
-            for troll in self.friendly_trolls.iter_mut() {
-                moves.push(troll.calculate_chopping_move(&mut self.world, false, &fields_to_avoid))
+            for (i, troll) in self.friendly_trolls.iter_mut().enumerate() {
+                let troll_move = if i == 1 {
+                    troll.calculate_planting_move(&mut self.world, &self.stash, &fields_to_avoid)
+                } else {
+                    troll.calculate_chopping_move(&mut self.world, false, &fields_to_avoid)
+                };
+
+                match troll_move {
+                    GameMove::Move((_, _, next_pos)) => {
+                        fields_to_avoid[next_pos.y][next_pos.x] = true
+                    }
+                    _ => fields_to_avoid[troll.pos.y][troll.pos.x] = true,
+                }
+                moves.push(troll_move);
             }
             return moves;
         }
+
+        let next_troll_stats: &[u8; 4] = next_troll_stats_option.unwrap();
 
         // Move the first troll out of the way
         if self.round == 0 {
             let troll = &self.friendly_trolls[0];
             moves.push(troll.calculate_mining_move(&mut self.world, &fields_to_avoid));
+            if let Some(train_move) = self.train_troll(n_trolls, next_troll_stats) {
+                moves.push(train_move)
+            }
             return moves;
         }
 
-        let next_troll_stats: &[u8; 4] = next_troll_stats_option.unwrap();
         let harvesting_priority = self
             .stash
             .calculate_harvesting_priority(n_trolls as u8, next_troll_stats);
 
-        for x in harvesting_priority.iter() {
-            eprintln!("{}", x)
+        let next_required_chopping_stat = next_troll_stats[3];
+        let required_iron =
+            next_required_chopping_stat * next_required_chopping_stat + n_trolls as u8;
+
+        for t in harvesting_priority.iter() {
+            eprintln!("{}", t);
         }
 
         for (i, troll) in self.friendly_trolls.iter_mut().enumerate() {
-            if i == 1 {
-                eprintln!("troll {} prio: {}", troll.id, harvesting_priority[0])
-            }
             let troll_move = match i {
                 0 => {
-                    if self.round < 150 {
-                        if self.stash.n_iron() < 7 {
-                            troll.calculate_mining_move(&mut self.world, &fields_to_avoid)
-                        } else {
-                            troll.calculate_planting_move(
-                                &mut self.world,
-                                &self.stash,
-                                &fields_to_avoid,
-                            )
-                        }
+                    if (self.stash.n_iron() < required_iron) & (n_trolls < 4) {
+                        troll.calculate_mining_move(&mut self.world, &fields_to_avoid)
                     } else {
-                        troll.calculate_chopping_move(&self.world, false, &fields_to_avoid)
+                        troll.calculate_planting_move(
+                            &mut self.world,
+                            &self.stash,
+                            &fields_to_avoid,
+                        )
                     }
                 }
                 1 => troll.calculate_harvesting_move(
@@ -899,9 +990,7 @@ impl Game {
                     &fields_to_avoid,
                 ),
                 3 => {
-                    let required_chopping_stat = next_troll_stats[3];
-                    if (self.stash.n_iron()
-                        >= required_chopping_stat * required_chopping_stat + n_trolls as u8)
+                    if (self.stash.n_iron() >= required_iron)
                         | (n_trolls < TROLL_TRAINING_STATS.len() + 1)
                     {
                         troll.calculate_chopping_move(&mut self.world, false, &fields_to_avoid)
@@ -912,15 +1001,10 @@ impl Game {
                 _ => troll.calculate_chopping_move(&mut self.world, false, &fields_to_avoid),
             };
 
-            // match troll_move {
-            //     GameMove::Move((_, pos)) => {
-            //         troll.target_pos = pos;
-            //         fields_to_avoid[pos.y][pos.x] = true
-            //     }
-            //     _ => {
-            //         troll.target_pos = troll.pos;
-            //     }
-            // }
+            match troll_move {
+                GameMove::Move((_, _, next_pos)) => fields_to_avoid[next_pos.y][next_pos.x] = true,
+                _ => fields_to_avoid[troll.pos.y][troll.pos.x] = true,
+            }
             moves.push(troll_move);
         }
         if let Some(train_move) = self.train_troll(n_trolls, next_troll_stats) {
