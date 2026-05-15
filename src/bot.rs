@@ -64,6 +64,8 @@ const RESOURCE_INDICES_FOR_TRAINING: [usize; 4] = [0, 1, 2, 4];
 
 const MAX_PLANTING_DISTANCE: u8 = 3;
 
+const NOT_PASSABLE_FIELDS: [Field; 4] = [Field::Iron, Field::Rock, Field::Water, Field::EnemyShack];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Up,
@@ -318,27 +320,27 @@ impl Troll {
             None,
             Some(MAX_PLANTING_DISTANCE),
         ) {
-            if let Some(seed) = stash.get_lowest_seed_we_have() {
-                let (tree_type, n_seeds) = self.get_most_carrying_seeds();
-                if n_seeds > 0 {
-                    // go and plant it
-                    if closest_grass == self.pos {
-                        // plant
-                        return GameMove::Plant((self.id, tree_type));
-                    }
-                    // go there
-                    return GameMove::Move((self.id, closest_grass, next_pos));
-                } else {
-                    // return home and refill
-                    if world.home.distance(&self.pos) <= 1 {
-                        // refill
-                        return GameMove::Pick((self.id, seed));
-                    }
-                    // go home
-                    let (target_pos, next_pos, _) =
-                        world.find_home(&self.pos, self.speed, fields_to_avoid);
-                    return GameMove::Move((self.id, target_pos, next_pos));
+            let (tree_type, n_seeds) = self.get_most_carrying_seeds();
+            if n_seeds > 0 {
+                // go and plant it
+                if closest_grass == self.pos {
+                    // plant
+                    return GameMove::Plant((self.id, tree_type));
                 }
+                // go there
+                return GameMove::Move((self.id, closest_grass, next_pos));
+            }
+
+            if let Some(seed) = stash.choose_best_seed_to_plant(world) {
+                // return home and refill
+                if world.home.distance(&self.pos) <= 1 {
+                    // refill
+                    return GameMove::Pick((self.id, seed));
+                }
+                // go home
+                let (target_pos, next_pos, _) =
+                    world.find_home(&self.pos, self.speed, fields_to_avoid);
+                return GameMove::Move((self.id, target_pos, next_pos));
             }
         }
 
@@ -644,15 +646,12 @@ impl World {
 
         for dir in DIRECTIONS.iter() {
             if let Ok(new_pos) = from_pos.add_direction(dir, self.size) {
-                match self[new_pos] {
-                    Field::Rock | Field::Water | Field::EnemyShack => continue,
-                    _ => {
-                        if new_pos.distance(&self.home) == 1 {
-                            return (new_pos, new_pos, 1);
-                        }
-                    }
+                if NOT_PASSABLE_FIELDS.contains(&self[new_pos]) {
+                    continue;
                 }
-
+                if new_pos.distance(&self.home) == 1 {
+                    return (new_pos, new_pos, 1);
+                }
                 queue.push_back((new_pos, new_pos, 1));
             }
         }
@@ -666,26 +665,26 @@ impl World {
 
             let field = &self[pos];
 
-            match field {
-                Field::Home => {
-                    panic!(
-                        "Should have not gotten here. We are already standing next to home. Troll that killed it is at {}",
-                        from_pos
-                    )
-                }
-                Field::Rock | Field::Water | Field::EnemyShack => continue,
-                _ => {
-                    if pos.distance(&self.home) == 1 {
-                        return (pos, first_pos, distance + 1);
+            if field == &Field::Home {
+                panic!(
+                    "Should have not gotten here. We are already standing next to home. Troll that killed it is at {}",
+                    from_pos
+                )
+            }
+
+            if NOT_PASSABLE_FIELDS.contains(field) {
+                continue;
+            }
+
+            if pos.distance(&self.home) == 1 {
+                return (pos, first_pos, distance + 1);
+            }
+            for dir in DIRECTIONS.iter() {
+                if let Ok(new_pos) = pos.add_direction(dir, self.size) {
+                    if distance <= troll_speed {
+                        first_pos = new_pos;
                     }
-                    for dir in DIRECTIONS.iter() {
-                        if let Ok(new_pos) = pos.add_direction(dir, self.size) {
-                            if distance <= troll_speed {
-                                first_pos = new_pos;
-                            }
-                            queue.push_back((new_pos, first_pos, distance + 1));
-                        }
-                    }
+                    queue.push_back((new_pos, first_pos, distance + 1));
                 }
             }
         }
@@ -720,7 +719,7 @@ impl World {
 
             let field = &self[pos];
 
-            if mem::discriminant(field) == mem::discriminant(field_type_target) {
+            if field == field_type_target {
                 match field {
                     Field::Tree(tree) => {
                         if tree.fruits > 0 {
@@ -738,24 +737,75 @@ impl World {
                 }
             }
 
-            match field {
-                Field::Rock | Field::Water | Field::EnemyShack | Field::Home => continue,
-                _ => {
-                    for dir in DIRECTIONS.iter() {
-                        if let Ok(new_pos) = pos.add_direction(dir, self.size) {
-                            if distance < max_distance.unwrap_or(u8::MAX) {
-                                if distance <= troll_speed {
-                                    first_pos = new_pos;
-                                }
-                                queue.push_back((new_pos, first_pos, distance + 1));
-                            }
+            if NOT_PASSABLE_FIELDS.contains(field) {
+                continue;
+            }
+
+            for dir in DIRECTIONS.iter() {
+                if let Ok(new_pos) = pos.add_direction(dir, self.size) {
+                    if distance < max_distance.unwrap_or(u8::MAX) {
+                        if distance <= troll_speed {
+                            first_pos = new_pos;
                         }
+                        queue.push_back((new_pos, first_pos, distance + 1));
                     }
                 }
             }
         }
 
         None
+    }
+
+    fn find_closest_trees_to_home(&self) -> [u8; 3] {
+        let mut queue: VecDeque<(Pos, u8)> = VecDeque::new();
+        let mut seen = (0..self.size.1)
+            .map(|_| (0..self.size.0).map(|_| false).collect())
+            .collect::<Vec<Vec<bool>>>();
+
+        let mut output = [u8::MAX; 3];
+
+        for dir in DIRECTIONS.iter() {
+            if let Ok(new_pos) = self.home.add_direction(dir, self.size) {
+                if NOT_PASSABLE_FIELDS.contains(&self[new_pos]) {
+                    continue;
+                }
+                queue.push_back((new_pos, 0));
+            }
+        }
+
+        while let Some((pos, distance)) = queue.pop_front() {
+            let was_field_seen = seen.get_mut(pos.y).unwrap().get_mut(pos.x).unwrap();
+            if *was_field_seen {
+                continue;
+            }
+            *was_field_seen = true;
+
+            let field = &self[pos];
+
+            match field {
+                Field::Tree(tree) => match tree.kind {
+                    TreeType::Plum => output[0] = output[0].min(distance),
+                    TreeType::Lemon => output[1] = output[1].min(distance),
+                    TreeType::Apple => output[2] = output[2].min(distance),
+                    _ => {}
+                },
+                _ => {
+                    if NOT_PASSABLE_FIELDS.contains(field) {
+                        continue;
+                    }
+
+                    for dir in DIRECTIONS.iter() {
+                        if let Ok(new_pos) = pos.add_direction(dir, self.size) {
+                            queue.push_back((new_pos, distance + 1));
+                        }
+                    }
+                }
+            }
+            if output.iter().max().unwrap() < &u8::MAX {
+                return output;
+            }
+        }
+        output
     }
 }
 
@@ -875,6 +925,23 @@ impl Stash {
 
     fn n_iron(&self) -> u8 {
         self.0[0][4]
+    }
+
+    fn choose_best_seed_to_plant(&self, world: &World) -> Option<TreeType> {
+        let my_stash = &self.0[0][..3];
+
+        if let Some((i, _)) = world
+            .find_closest_trees_to_home()
+            .iter()
+            .zip(my_stash)
+            .enumerate()
+            .filter(|(_, (_, n))| **n > 0)
+            .sorted_by_key(|(_, (d, _))| **d)
+            .nth_back(0)
+        {
+            return Some(TREE_TYPES[i]);
+        }
+        None
     }
 }
 
