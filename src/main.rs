@@ -18,7 +18,7 @@ fn main() {
     let mut vec_time = 0;
     let mut hash_time = 0;
 
-    for i in (0..100) {
+    for i in 0..100 {
         println!("run {}", i);
         let width = rng.random_range(10..20);
         let height = rng.random_range(10..20);
@@ -51,7 +51,7 @@ fn main() {
     println!("Hash took {} micros", hash_time);
 }
 
-fn bfs_hash(map: &Vec<Vec<i32>>, start: (usize, usize), width: usize, height: usize) {
+fn bfs_hash(map: &[Vec<i32>], start: (usize, usize), width: usize, height: usize) {
     let mut queue = VecDeque::new();
     let mut seen: HashSet<(usize, usize)> = HashSet::new();
     queue.push_back(start);
@@ -79,7 +79,7 @@ fn bfs_hash(map: &Vec<Vec<i32>>, start: (usize, usize), width: usize, height: us
     }
 }
 
-fn bfs_vec(map: &Vec<Vec<i32>>, start: (usize, usize), width: usize, height: usize) {
+fn bfs_vec(map: &[Vec<i32>], start: (usize, usize), width: usize, height: usize) {
     let mut queue = VecDeque::new();
     let mut seen: Vec<Vec<bool>> = (0..height)
         .map(|_| (0..width).map(|_| false).collect())
