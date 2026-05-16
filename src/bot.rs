@@ -318,13 +318,14 @@ impl From<Vec<String>> for Troll {
 impl Troll {
     fn calculate_engame_move(
         &self,
+        round: u16,
         troll_i: usize,
         world: &World,
         stash: &Stash,
         fields_to_avoid: &[Vec<bool>],
     ) -> GameMove {
-        if troll_i == 1 {
-            self.calculate_planting_move(world, stash, fields_to_avoid)
+        if (troll_i == 1) & (round < 290) {
+            self.calculate_planting_move(world, stash, fields_to_avoid, true)
         } else {
             self.calculate_chopping_move(world, false, fields_to_avoid)
         }
@@ -346,7 +347,7 @@ impl Troll {
                 if (stash.n_iron() < required_iron) & (n_trolls < 4) {
                     self.calculate_mining_move(world, fields_to_avoid)
                 } else {
-                    self.calculate_planting_move(world, stash, fields_to_avoid)
+                    self.calculate_planting_move(world, stash, fields_to_avoid, false)
                 }
             }
             1 => {
@@ -371,6 +372,7 @@ impl Troll {
         world: &World,
         stash: &Stash,
         fields_to_avoid: &[Vec<bool>],
+        is_endgame: bool,
     ) -> GameMove {
         if let Some((closest_grass, next_pos, _)) = world.find_closest_field_from_pos(
             &world.home,
@@ -391,7 +393,7 @@ impl Troll {
                 return GameMove::Move((self.id, closest_grass, next_pos));
             }
 
-            if let Some(seed) = stash.choose_best_seed_to_plant(world) {
+            if let Some(seed) = stash.choose_best_seed_to_plant(world, is_endgame) {
                 // return home and refill
                 if world.home.distance(&self.pos) <= 1 {
                     // refill
@@ -991,7 +993,10 @@ impl Stash {
         self.0[0][4]
     }
 
-    fn choose_best_seed_to_plant(&self, world: &World) -> Option<TreeType> {
+    fn choose_best_seed_to_plant(&self, world: &World, is_endgame: bool) -> Option<TreeType> {
+        if is_endgame & (self.0[0][3] > 0) {
+            return Some(TreeType::Banana);
+        }
         let my_stash = &self.0[0][..3];
 
         if let Some((i, _)) = world
@@ -1086,7 +1091,13 @@ impl Game {
                     (
                         i,
                         troll,
-                        troll.calculate_engame_move(i, &self.world, &self.stash, &fields_to_avoid),
+                        troll.calculate_engame_move(
+                            self.round,
+                            i,
+                            &self.world,
+                            &self.stash,
+                            &fields_to_avoid,
+                        ),
                     )
                 })
                 .collect();
@@ -1098,6 +1109,7 @@ impl Game {
                     GameMove::Move((_, _, next_pos)) => {
                         if fields_to_avoid[next_pos.y][next_pos.x] {
                             let new_move = troll.calculate_engame_move(
+                                self.round,
                                 *i,
                                 &self.world,
                                 &self.stash,
