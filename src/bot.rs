@@ -59,7 +59,7 @@ const TREE_TYPES: [TreeType; 4] = [
     TreeType::Banana,
 ];
 
-const TROLL_TRAINING_STATS: [[u8; 4]; 4] = [[1, 1, 1, 0], [1, 1, 1, 1], [2, 2, 0, 2], [2, 4, 0, 2]];
+const TROLL_TRAINING_STATS: [[u8; 4]; 4] = [[1, 1, 1, 0], [1, 1, 1, 1], [2, 2, 0, 2], [2, 2, 0, 2]];
 
 const RESOURCE_INDICES_FOR_TRAINING: [usize; 4] = [0, 1, 2, 4];
 
@@ -356,10 +356,10 @@ impl Troll {
                 self.calculate_harvesting_move(world, Some(harvesting_priority[1]), fields_to_avoid)
             }
             3 => {
-                if (stash.n_iron() >= required_iron) | (n_trolls < TROLL_TRAINING_STATS.len() + 1) {
-                    self.calculate_chopping_move(world, false, fields_to_avoid)
-                } else {
+                if (stash.n_iron() < required_iron) & (n_trolls <= TROLL_TRAINING_STATS.len() + 1) {
                     self.calculate_mining_move(world, fields_to_avoid)
+                } else {
+                    self.calculate_chopping_move(world, false, fields_to_avoid)
                 }
             }
             _ => self.calculate_chopping_move(world, false, fields_to_avoid),
@@ -477,8 +477,12 @@ impl Troll {
         if self.has_space() {
             match world[self.pos] {
                 Field::Tree(tree) => {
-                    if let Some(prio) = priority {
-                        if (tree.kind == prio) & (tree.fruits > 0) {
+                    if tree.fruits > 0 {
+                        if let Some(prio) = priority {
+                            if tree.kind == prio {
+                                return GameMove::Harvest(self.id);
+                            }
+                        } else {
                             return GameMove::Harvest(self.id);
                         }
                     }
