@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+#![allow(clippy::non_canonical_partial_ord_impl)]
 use std::{
     cmp::Ordering,
     collections::VecDeque,
@@ -144,6 +145,7 @@ impl Display for Pos {
     }
 }
 
+#[derive(Clone, Copy)]
 enum GameMove {
     Move((TrollID, Pos, Pos)), // Troll ID, target position, next position
     Harvest(TrollID),
@@ -154,6 +156,12 @@ enum GameMove {
     Train([u8; 4]),
     Mine(TrollID),
     Chop(TrollID),
+}
+
+impl Ord for GameMove {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.partial_cmp(other).unwrap()
+    }
 }
 
 impl PartialOrd for GameMove {
@@ -176,6 +184,8 @@ impl PartialEq for GameMove {
         mem::discriminant(self) == mem::discriminant(other)
     }
 }
+
+impl Eq for GameMove {}
 
 impl Display for GameMove {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -306,6 +316,56 @@ impl From<Vec<String>> for Troll {
 }
 
 impl Troll {
+    fn calculate_engame_move(
+        &self,
+        troll_i: usize,
+        world: &World,
+        stash: &Stash,
+        fields_to_avoid: &[Vec<bool>],
+    ) -> GameMove {
+        if troll_i == 1 {
+            self.calculate_planting_move(world, stash, fields_to_avoid)
+        } else {
+            self.calculate_chopping_move(world, false, fields_to_avoid)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn calculate_early_and_midgame_move(
+        &self,
+        troll_i: usize,
+        n_trolls: usize,
+        world: &World,
+        stash: &Stash,
+        fields_to_avoid: &[Vec<bool>],
+        required_iron: u8,
+        harvesting_priority: &[TreeType],
+    ) -> GameMove {
+        match troll_i {
+            0 => {
+                if (stash.n_iron() < required_iron) & (n_trolls < 4) {
+                    self.calculate_mining_move(world, fields_to_avoid)
+                } else {
+                    self.calculate_planting_move(world, stash, fields_to_avoid)
+                }
+            }
+            1 => {
+                self.calculate_harvesting_move(world, Some(harvesting_priority[0]), fields_to_avoid)
+            }
+            2 => {
+                self.calculate_harvesting_move(world, Some(harvesting_priority[1]), fields_to_avoid)
+            }
+            3 => {
+                if (stash.n_iron() >= required_iron) | (n_trolls < TROLL_TRAINING_STATS.len() + 1) {
+                    self.calculate_chopping_move(world, false, fields_to_avoid)
+                } else {
+                    self.calculate_mining_move(world, fields_to_avoid)
+                }
+            }
+            _ => self.calculate_chopping_move(world, false, fields_to_avoid),
+        }
+    }
+
     fn calculate_planting_move(
         &self,
         world: &World,
@@ -1005,13 +1065,8 @@ impl Game {
         self.opponent_trolls = opponent_trolls;
     }
 
-    /// First troll is a seeder
-    /// Second miner, cutter
-    /// Third gatherer
-    /// Fourth cutter
     fn calculate_troll_moves(&mut self) -> Vec<GameMove> {
         let n_trolls = self.friendly_trolls.len();
-        let mut moves = Vec::with_capacity(n_trolls);
         let mut fields_to_avoid = (0..self.world.size.1)
             .map(|_| (0..self.world.size.0).map(|_| false).collect())
             .collect::<Vec<Vec<bool>>>();
@@ -1019,28 +1074,56 @@ impl Game {
         let next_troll_stats_option = TROLL_TRAINING_STATS.get(n_trolls - 1);
 
         if next_troll_stats_option.is_none() | (self.round > 250) {
-            for (i, troll) in self.friendly_trolls.iter_mut().enumerate() {
-                let troll_move = if i == 1 {
-                    troll.calculate_planting_move(&self.world, &self.stash, &fields_to_avoid)
-                } else {
-                    troll.calculate_chopping_move(&self.world, false, &fields_to_avoid)
-                };
+            let moves: Vec<(usize, &Troll, GameMove)> = self
+                .friendly_trolls
+                .iter()
+                .enumerate()
+                .map(|(i, troll)| {
+                    (
+                        i,
+                        troll,
+                        troll.calculate_engame_move(i, &self.world, &self.stash, &fields_to_avoid),
+                    )
+                })
+                .collect();
 
-                match troll_move {
+            return moves
+                .iter()
+                .sorted_by_key(|(_, _, m)| m)
+                .map(|(i, troll, troll_move)| match troll_move {
                     GameMove::Move((_, _, next_pos)) => {
-                        fields_to_avoid[next_pos.y][next_pos.x] = true
+                        if fields_to_avoid[next_pos.y][next_pos.x] {
+                            let new_move = troll.calculate_engame_move(
+                                *i,
+                                &self.world,
+                                &self.stash,
+                                &fields_to_avoid,
+                            );
+                            match new_move {
+                                GameMove::Move((_, _, new_next_pos)) => {
+                                    fields_to_avoid[new_next_pos.y][new_next_pos.x] = true
+                                }
+                                _ => fields_to_avoid[troll.pos.y][troll.pos.x] = true,
+                            }
+                            new_move
+                        } else {
+                            fields_to_avoid[next_pos.y][next_pos.x] = true;
+                            *troll_move
+                        }
                     }
-                    _ => fields_to_avoid[troll.pos.y][troll.pos.x] = true,
-                }
-                moves.push(troll_move);
-            }
-            return moves;
+                    _ => {
+                        fields_to_avoid[troll.pos.y][troll.pos.x] = true;
+                        *troll_move
+                    }
+                })
+                .collect();
         }
 
         let next_troll_stats: &[u8; 4] = next_troll_stats_option.unwrap();
 
         // Move the first troll out of the way
         if self.round == 0 {
+            let mut moves = Vec::with_capacity(n_trolls + 1);
             let troll = &self.friendly_trolls[0];
             moves.push(troll.calculate_mining_move(&self.world, &fields_to_avoid));
             if let Some(train_move) = self.train_troll(n_trolls, next_troll_stats) {
@@ -1057,47 +1140,61 @@ impl Game {
         let required_iron =
             next_required_chopping_stat * next_required_chopping_stat + n_trolls as u8;
 
-        for t in harvesting_priority.iter() {
-            eprintln!("{}", t);
-        }
+        let temp_moves: Vec<(usize, &Troll, GameMove)> = self
+            .friendly_trolls
+            .iter()
+            .enumerate()
+            .map(|(i, troll)| {
+                (
+                    i,
+                    troll,
+                    troll.calculate_early_and_midgame_move(
+                        i,
+                        n_trolls,
+                        &self.world,
+                        &self.stash,
+                        &fields_to_avoid,
+                        required_iron,
+                        &harvesting_priority,
+                    ),
+                )
+            })
+            .collect();
 
-        for (i, troll) in self.friendly_trolls.iter_mut().enumerate() {
-            let troll_move = match i {
-                0 => {
-                    if (self.stash.n_iron() < required_iron) & (n_trolls < 4) {
-                        troll.calculate_mining_move(&self.world, &fields_to_avoid)
+        let mut moves: Vec<GameMove> = temp_moves
+            .iter()
+            .sorted_by_key(|(_, _, m)| m)
+            .map(|(i, troll, troll_move)| match troll_move {
+                GameMove::Move((_, _, next_pos)) => {
+                    if fields_to_avoid[next_pos.y][next_pos.x] {
+                        let new_move = troll.calculate_early_and_midgame_move(
+                            *i,
+                            n_trolls,
+                            &self.world,
+                            &self.stash,
+                            &fields_to_avoid,
+                            required_iron,
+                            &harvesting_priority,
+                        );
+                        match new_move {
+                            GameMove::Move((_, _, new_next_pos)) => {
+                                fields_to_avoid[new_next_pos.y][new_next_pos.x] = true
+                            }
+                            _ => fields_to_avoid[troll.pos.y][troll.pos.x] = true,
+                        }
+                        new_move
                     } else {
-                        troll.calculate_planting_move(&self.world, &self.stash, &fields_to_avoid)
+                        fields_to_avoid[next_pos.y][next_pos.x] = true;
+                        *troll_move
                     }
                 }
-                1 => troll.calculate_harvesting_move(
-                    &self.world,
-                    Some(harvesting_priority[0]),
-                    &fields_to_avoid,
-                ),
-                2 => troll.calculate_harvesting_move(
-                    &self.world,
-                    Some(harvesting_priority[1]),
-                    &fields_to_avoid,
-                ),
-                3 => {
-                    if (self.stash.n_iron() >= required_iron)
-                        | (n_trolls < TROLL_TRAINING_STATS.len() + 1)
-                    {
-                        troll.calculate_chopping_move(&self.world, false, &fields_to_avoid)
-                    } else {
-                        troll.calculate_mining_move(&self.world, &fields_to_avoid)
-                    }
+                _ => {
+                    fields_to_avoid[troll.pos.y][troll.pos.x] = true;
+                    *troll_move
                 }
-                _ => troll.calculate_chopping_move(&self.world, false, &fields_to_avoid),
-            };
+            })
+            .collect();
 
-            match troll_move {
-                GameMove::Move((_, _, next_pos)) => fields_to_avoid[next_pos.y][next_pos.x] = true,
-                _ => fields_to_avoid[troll.pos.y][troll.pos.x] = true,
-            }
-            moves.push(troll_move);
-        }
         if let Some(train_move) = self.train_troll(n_trolls, next_troll_stats) {
             moves.push(train_move)
         }
