@@ -59,7 +59,7 @@ const TREE_TYPES: [TreeType; 4] = [
     TreeType::Banana,
 ];
 
-const TROLL_TRAINING_STATS: [[u8; 4]; 4] = [[1, 1, 1, 0], [1, 1, 1, 1], [2, 2, 0, 2], [2, 2, 0, 2]];
+const TROLL_TRAINING_STATS: [[u8; 4]; 4] = [[2, 1, 1, 0], [2, 1, 1, 1], [2, 2, 0, 2], [2, 2, 0, 2]];
 
 const RESOURCE_INDICES_FOR_TRAINING: [usize; 4] = [0, 1, 2, 4];
 
@@ -342,16 +342,31 @@ impl Troll {
         required_iron: u8,
         harvesting_priority: &[TreeType],
     ) -> GameMove {
+        let is_first_mining = (stash.n_iron() < required_iron) & (n_trolls < 4);
         match troll_i {
             0 => {
-                if (stash.n_iron() < required_iron) & (n_trolls < 4) {
+                if n_trolls == 1 {
+                    self.calculate_harvesting_move(
+                        world,
+                        Some(harvesting_priority[0]),
+                        fields_to_avoid,
+                    )
+                } else if is_first_mining {
                     self.calculate_mining_move(world, fields_to_avoid)
                 } else {
                     self.calculate_planting_move(world, stash, fields_to_avoid, false)
                 }
             }
             1 => {
-                self.calculate_harvesting_move(world, Some(harvesting_priority[0]), fields_to_avoid)
+                if is_first_mining {
+                    self.calculate_planting_move(world, stash, fields_to_avoid, false)
+                } else {
+                    self.calculate_harvesting_move(
+                        world,
+                        Some(harvesting_priority[0]),
+                        fields_to_avoid,
+                    )
+                }
             }
             2 => {
                 self.calculate_harvesting_move(world, Some(harvesting_priority[1]), fields_to_avoid)
@@ -381,6 +396,7 @@ impl Troll {
             &Field::Grass,
             None,
             Some(MAX_PLANTING_DISTANCE),
+            false,
         ) {
             let (tree_type, n_seeds) = self.get_most_carrying_seeds();
             if n_seeds > 0 {
@@ -429,6 +445,7 @@ impl Troll {
                 &Field::Iron,
                 None,
                 None,
+                false,
             ) {
                 return GameMove::Move((self.id, target_pos, next_pos));
             }
@@ -459,8 +476,10 @@ impl Troll {
                         self.speed,
                         fields_to_avoid,
                         &Field::Tree(Tree::default()),
+                        // Did you parents never teach you anything? Always chop bananas
+                        Some(TreeType::Banana),
                         None,
-                        None,
+                        true,
                     ) {
                         return GameMove::Move((self.id, target_pos, next_pos));
                     }
@@ -502,6 +521,7 @@ impl Troll {
                 &Field::Tree(Tree::default()),
                 priority,
                 None,
+                false,
             ) {
                 return GameMove::Move((self.id, target_pos, next_pos));
             }
@@ -715,7 +735,7 @@ impl World {
                 if NOT_PASSABLE_FIELDS.contains(&self[new_pos]) {
                     continue;
                 }
-                if new_pos.distance(&self.home) == 1 {
+                if (new_pos.distance(&self.home) == 1) & !seen[new_pos.y][new_pos.x] {
                     return (new_pos, new_pos, 1);
                 }
                 queue.push_back((new_pos, new_pos, 1));
@@ -758,6 +778,7 @@ impl World {
         (self.home, self.home, u8::MAX)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn find_closest_field_from_pos(
         &self,
         from_pos: &Pos,
@@ -766,6 +787,7 @@ impl World {
         field_type_target: &Field,
         tree_priority: Option<TreeType>,
         max_distance: Option<u8>,
+        is_chopping: bool,
     ) -> Option<(Pos, Pos, u8)> {
         let mut queue: VecDeque<(Pos, Pos, u8)> = VecDeque::new();
         let mut seen = fields_to_avoid.to_owned();
@@ -787,16 +809,18 @@ impl World {
 
             if field == field_type_target {
                 match field {
-                    Field::Tree(tree) => {
-                        if tree.fruits > 0 {
-                            match tree_priority {
-                                Some(tree_prio) => {
-                                    if tree.kind == tree_prio {
-                                        return Some((pos, first_pos, distance));
-                                    }
-                                }
-                                None => return Some((pos, first_pos, distance)),
+                    Field::Tree(tree) => match tree_priority {
+                        Some(tree_prio) => {
+                            if (tree.kind == tree_prio) & ((tree.fruits > 0) | is_chopping) {
+                                return Some((pos, first_pos, distance));
                             }
+                        }
+                        None => return Some((pos, first_pos, distance)),
+                    },
+                    // only plant away from opponents
+                    Field::Grass => {
+                        if self.enemy_home.distance(&pos) > 4 {
+                            return Some((pos, first_pos, distance));
                         }
                     }
                     _ => return Some((pos, first_pos, distance)),
@@ -848,26 +872,25 @@ impl World {
 
             let field = &self[pos];
 
-            match field {
-                Field::Tree(tree) => match tree.kind {
+            if let Field::Tree(tree) = field {
+                match tree.kind {
                     TreeType::Plum => output[0] = output[0].min(distance),
                     TreeType::Lemon => output[1] = output[1].min(distance),
                     TreeType::Apple => output[2] = output[2].min(distance),
                     _ => {}
-                },
-                _ => {
-                    if NOT_PASSABLE_FIELDS.contains(field) {
-                        continue;
-                    }
-
-                    for dir in DIRECTIONS.iter() {
-                        if let Ok(new_pos) = pos.add_direction(dir, self.size) {
-                            queue.push_back((new_pos, distance + 1));
-                        }
-                    }
                 }
             }
-            if output.iter().max().unwrap() < &u8::MAX {
+
+            if NOT_PASSABLE_FIELDS.contains(field) {
+                continue;
+            }
+
+            for dir in DIRECTIONS.iter() {
+                if let Ok(new_pos) = pos.add_direction(dir, self.size) {
+                    queue.push_back((new_pos, distance + 1));
+                }
+            }
+            if output.iter().all(|d| *d < u8::MAX) {
                 return output;
             }
         }
@@ -911,28 +934,6 @@ impl Stash {
             .enumerate()
             .max_by_key(|(_, n)| **n)
             .unwrap();
-        TREE_TYPES[tree_i]
-    }
-
-    fn get_lowest_seed_we_have(&self) -> Option<TreeType> {
-        if let Some((tree_i, _)) = self.0[0][..3] // Ignoring bananas for all the banana haters
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| **n > 0)
-            .min_by_key(|(_, n)| **n)
-        {
-            return Some(TREE_TYPES[tree_i]);
-        }
-        None
-    }
-
-    fn get_lowest_seed(&self) -> TreeType {
-        let (tree_i, _) = self.0[0][..3] // Ignoring bananas for all the banana haters
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, n)| **n)
-            .unwrap();
-
         TREE_TYPES[tree_i]
     }
 
@@ -994,21 +995,28 @@ impl Stash {
     }
 
     fn choose_best_seed_to_plant(&self, world: &World, is_endgame: bool) -> Option<TreeType> {
-        if is_endgame & (self.0[0][3] > 0) {
+        let my_stash = self.0[0];
+        if is_endgame & (my_stash[3] > 0) {
             return Some(TreeType::Banana);
         }
-        let my_stash = &self.0[0][..3];
+
+        for (i, distance) in world.find_closest_trees_to_home().iter().enumerate() {
+            eprintln!("{}: {}", TREE_TYPES[i], distance)
+        }
 
         if let Some((i, _)) = world
             .find_closest_trees_to_home()
             .iter()
-            .zip(my_stash)
+            .zip(&my_stash[..3])
             .enumerate()
-            .filter(|(_, (_, n))| **n > 0)
+            .filter(|(_, (distance, n))| (**distance > 2) & (**n > 0))
             .sorted_by_key(|(_, (d, _))| **d)
             .nth_back(0)
         {
             return Some(TREE_TYPES[i]);
+        }
+        if my_stash[3] > 0 {
+            return Some(TreeType::Banana);
         }
         None
     }
